@@ -2,18 +2,26 @@ package com.qiquhao.rgbwlight;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.DownloadManager;
 import android.app.AlertDialog;
 import android.app.TimePickerDialog;
 import android.bluetooth.BluetoothAdapter;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.drawable.Drawable;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
+import android.net.Uri;
 import android.os.Bundle;
+import android.os.Environment;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.util.TypedValue;
@@ -43,10 +51,11 @@ public class MainActivity extends Activity implements BleLight.Listener {
 
     private static final int C_BG = 0xFFFFFFFF;
     private static final int C_BLUE = 0xFF2E7CF0;
-    private static final int C_TEXT = 0xFF222222;
-    private static final int C_GRAY = 0xFF8A8A8A;
-    private static final int C_LINE = 0xFFE8E8E8;
-    private static final int C_PAGE_BG = 0xFFF6F7F9;
+    private static final int C_TEXT = 0xFF1F2329;
+    private static final int C_GRAY = 0xFF6B7280;
+    private static final int C_HINT = 0xFF9AA0A6;
+    private static final int C_LINE = 0xFFECEFF3;
+    private static final int C_PAGE_BG = 0xFFF5F6F8;
 
     // 情景预设（RGBW）
     private static final String[] PRESET_NAMES = {"海水", "溪流", "黄昏", "雷龙", "七彩", "鹦鹉", "红草", "绿草", "金鱼", "红龙", "锦鲤"};
@@ -80,6 +89,7 @@ public class MainActivity extends Activity implements BleLight.Listener {
 
     private TextView titleText;
     private TextView btnScan;
+    private TextView scanEmpty;
     private ScrollView scanScroll;
     private LinearLayout deviceList;
     private LinearLayout devicePage;
@@ -115,6 +125,7 @@ public class MainActivity extends Activity implements BleLight.Listener {
     private boolean brightDragging = false;
     private final boolean[] chDragging = new boolean[4];
     private final TextView[] customSlots = new TextView[6];
+    private final TextView[] fixedSwatches = new TextView[6];
     private final List<int[]> customColors = new ArrayList<int[]>();
 
     // 情景页
@@ -126,7 +137,7 @@ public class MainActivity extends Activity implements BleLight.Listener {
     private int stOn = -1;
     private int stOff = -1;
     private int stLoop = 0;
-    private TextView stOnVal, stOffVal, stLoopVal, stBtn;
+    private TextView stOnVal, stOffVal, stLoopVal, stBtn, stStatus;
 
     // 定时页
     private final List<int[]> nodes = new ArrayList<int[]>(); // {time, r, g, b, w}
@@ -136,6 +147,39 @@ public class MainActivity extends Activity implements BleLight.Listener {
     private LinearLayout nodeListBox;
     private final TextView[] weekViews = new TextView[7];
     private TextView methodGrad, methodJump;
+
+    private boolean updateChecking = false;
+    private long downloadId = -1;
+    private boolean receiverRegistered = false;
+    private final BroadcastReceiver downloadReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (intent == null || !DownloadManager.ACTION_DOWNLOAD_COMPLETE.equals(intent.getAction())) return;
+            long id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1);
+            if (downloadId < 0 || id != downloadId) return;
+            DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+            if (dm == null) return;
+            DownloadManager.Query q = new DownloadManager.Query();
+            q.setFilterById(id);
+            android.database.Cursor c = null;
+            try {
+                c = dm.query(q);
+                if (c != null && c.moveToFirst()) {
+                    int st = c.getInt(c.getColumnIndex(DownloadManager.COLUMN_STATUS));
+                    if (st == DownloadManager.STATUS_SUCCESSFUL) {
+                        Uri uri = dm.getUriForDownloadedFile(id);
+                        showBubble("下载完成，正在安装");
+                        installApk(uri);
+                    } else {
+                        showBubble("下载失败，请稍后重试");
+                    }
+                }
+            } catch (Exception e) {
+                showBubble("下载失败，请稍后重试");
+            } finally {
+                if (c != null) try { c.close(); } catch (Exception ignored) {}
+            }
+        }
+    };
 
     private TextView bubble;
     private final Runnable hideBubble = new Runnable() {
@@ -164,6 +208,15 @@ public class MainActivity extends Activity implements BleLight.Listener {
         setContentView(buildUi());
         applyValuesToUi();
 
+        try {
+            IntentFilter f = new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE);
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(downloadReceiver, f, Context.RECEIVER_EXPORTED);
+            else registerReceiver(downloadReceiver, f);
+            receiverRegistered = true;
+        } catch (Exception ignored) {}
+        mainHandler.postDelayed(new Runnable() {
+            @Override public void run() { checkUpdate(false); }
+        }, 1200);
         if (!checkAndRequestPermissions()) return;
         ensureBluetoothAndScan();
     }
@@ -212,6 +265,41 @@ public class MainActivity extends Activity implements BleLight.Listener {
 
     // ---------------- 界面骨架 ----------------
 
+    private Drawable rippleBg(Drawable content, int rippleColor) {
+        return new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(rippleColor), content, null);
+    }
+
+    private GradientDrawable card(int fill, int stroke, int radius) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(fill);
+        g.setCornerRadius(dp(radius));
+        if (stroke != 0) g.setStroke(dp(1), stroke);
+        return g;
+    }
+
+    private TextView button(String text, boolean primary) {
+        TextView b = tv(text, primary ? 0xFFFFFFFF : C_BLUE, 15);
+        b.setGravity(Gravity.CENTER);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        Drawable bg = primary ? shape(C_BLUE, C_BLUE, 0, 12) : shape(C_BG, 0xFFDCE3EE, 1, 12);
+        b.setBackground(rippleBg(bg, primary ? 0x55FFFFFF : 0x222E7CF0));
+        b.setClickable(true);
+        return b;
+    }
+
+    private void setSeekTint(SeekBar bar, int color) {
+        android.content.res.ColorStateList c = android.content.res.ColorStateList.valueOf(color);
+        bar.setProgressTintList(c);
+        bar.setThumbTintList(c);
+        bar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(0xFFE8ECF1));
+    }
+
+    private TextView sectionTitle(String text) {
+        TextView t = tv(text, C_HINT, 12);
+        t.setPadding(dp(4), dp(8), 0, dp(6));
+        return t;
+    }
+
     private View buildUi() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -221,12 +309,26 @@ public class MainActivity extends Activity implements BleLight.Listener {
         header.setPadding(dp(16), 0, dp(12), 0);
         header.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
 
-        titleText = tv("水族灯", C_TEXT, 19);
-        titleText.setTypeface(Typeface.DEFAULT_BOLD);
-        header.addView(titleText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView logo = tv("灯", 0xFFFFFFFF, 13);
+        logo.setTypeface(Typeface.DEFAULT_BOLD);
+        logo.setGravity(Gravity.CENTER);
+        logo.setBackground(shape(C_BLUE, C_BLUE, 0, 8));
+        header.addView(logo, new LinearLayout.LayoutParams(dp(28), dp(28)));
 
-        btnScan = tv("扫描", C_BLUE, 15);
-        btnScan.setPadding(dp(12), dp(8), dp(4), dp(8));
+        titleText = tv("水族灯", C_TEXT, 18);
+        titleText.setTypeface(Typeface.DEFAULT_BOLD);
+        titleText.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override public boolean onLongClick(View v) { checkUpdate(true); return true; }
+        });
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tlp.leftMargin = dp(10);
+        header.addView(titleText, tlp);
+
+        btnScan = tv("扫描", C_BLUE, 14);
+        btnScan.setTypeface(Typeface.DEFAULT_BOLD);
+        btnScan.setGravity(Gravity.CENTER);
+        btnScan.setPadding(dp(16), 0, dp(16), 0);
+        btnScan.setBackground(rippleBg(shape(0xFFEAF1FE, 0xFFEAF1FE, 0, 17), 0x332E7CF0));
         btnScan.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (connected) {
@@ -238,7 +340,7 @@ public class MainActivity extends Activity implements BleLight.Listener {
                 }
             }
         });
-        header.addView(btnScan);
+        header.addView(btnScan, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)));
         root.addView(header);
 
         View topLine = new View(this);
@@ -252,9 +354,27 @@ public class MainActivity extends Activity implements BleLight.Listener {
         // 扫描页
         scanScroll = new ScrollView(this);
         scanScroll.setLayoutParams(new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        scanScroll.setBackgroundColor(C_BG);
+        scanScroll.setBackgroundColor(C_PAGE_BG);
+        LinearLayout scanBox = column();
+        scanBox.setPadding(dp(12), dp(10), dp(12), dp(16));
+        TextView hint = tv("打开水族灯电源，靠近手机即可自动发现", C_HINT, 12);
+        hint.setPadding(dp(6), dp(2), dp(6), dp(10));
+        scanBox.addView(hint);
         deviceList = column();
-        scanScroll.addView(deviceList);
+        scanBox.addView(deviceList);
+        scanEmpty = tv("未发现设备\n确认灯已通电，且没有被其他手机连接", C_HINT, 13);
+        scanEmpty.setGravity(Gravity.CENTER);
+        scanEmpty.setPadding(0, dp(70), 0, dp(20));
+        scanEmpty.setVisibility(View.GONE);
+        scanBox.addView(scanEmpty);
+        TextView checkBtn = tv("检查更新", C_BLUE, 13);
+        checkBtn.setGravity(Gravity.CENTER);
+        checkBtn.setPadding(0, dp(22), 0, dp(10));
+        checkBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { checkUpdate(true); }
+        });
+        scanBox.addView(checkBtn);
+        scanScroll.addView(scanBox);
         content.addView(scanScroll);
 
         // 设备页
@@ -279,12 +399,12 @@ public class MainActivity extends Activity implements BleLight.Listener {
         }
 
         // 底部导航
-        LinearLayout nav = row();
-        nav.setBackgroundColor(C_BG);
-        nav.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(62)));
         View navLine = new View(this);
         navLine.setBackgroundColor(C_LINE);
         devicePage.addView(navLine, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+        LinearLayout nav = row();
+        nav.setBackgroundColor(C_BG);
+        nav.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(60)));
         devicePage.addView(nav);
         for (int i = 0; i < 4; i++) {
             final int idx = i;
@@ -293,10 +413,10 @@ public class MainActivity extends Activity implements BleLight.Listener {
             item.setPadding(0, dp(6), 0, dp(4));
             TabIconView icon = new TabIconView(this);
             icon.setType(tabIconTypes[i]);
-            item.addView(icon, new LinearLayout.LayoutParams(dp(26), dp(26)));
-            TextView label = tv(tabNames[i], C_GRAY, 11);
+            item.addView(icon, new LinearLayout.LayoutParams(dp(24), dp(24)));
+            TextView label = tv(tabNames[i], C_HINT, 11);
             label.setGravity(Gravity.CENTER);
-            label.setPadding(0, dp(3), 0, 0);
+            label.setPadding(0, dp(4), 0, 0);
             item.addView(label, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             item.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) { switchTab(idx); }
@@ -314,12 +434,13 @@ public class MainActivity extends Activity implements BleLight.Listener {
         bubble.setTextColor(0xFFFFFFFF);
         bubble.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         bubble.setGravity(Gravity.CENTER);
-        bubble.setPadding(dp(18), dp(10), dp(18), dp(10));
-        bubble.setBackground(shape(0xE6222222, 0x00000000, 0, 20));
+        bubble.setPadding(dp(20), dp(11), dp(20), dp(11));
+        bubble.setBackground(shape(0xE61F2329, 0x00000000, 0, 22));
+        bubble.setElevation(dp(6));
         bubble.setVisibility(View.GONE);
         FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         blp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-        blp.bottomMargin = dp(96);
+        blp.bottomMargin = dp(92);
         wrapper.addView(bubble, blp);
         return wrapper;
     }
@@ -359,8 +480,8 @@ public class MainActivity extends Activity implements BleLight.Listener {
         currentTab = idx;
         for (int i = 0; i < 4; i++) {
             pages[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
-            tabIcons[i].setIconColor(i == idx ? C_BLUE : C_GRAY);
-            tabLabels[i].setTextColor(i == idx ? C_BLUE : C_GRAY);
+            tabIcons[i].setIconColor(i == idx ? C_BLUE : C_HINT);
+            tabLabels[i].setTextColor(i == idx ? C_BLUE : C_HINT);
         }
         if (idx == 1) refreshSceneSelection();
         if (idx == 2) refreshSimpleTimerUi();
@@ -395,10 +516,11 @@ public class MainActivity extends Activity implements BleLight.Listener {
         // 电源
         LinearLayout prow = row();
         prow.setGravity(Gravity.END);
-        powerBtn = tv("开灯", 0xFFFFFFFF, 15);
+        powerBtn = tv("开灯", 0xFFFFFFFF, 14);
         powerBtn.setTypeface(Typeface.DEFAULT_BOLD);
         powerBtn.setGravity(Gravity.CENTER);
-        powerBtn.setLayoutParams(new LinearLayout.LayoutParams(dp(96), dp(40)));
+        powerBtn.setBackground(rippleBg(shape(C_BLUE, C_BLUE, 0, 18), 0x55FFFFFF));
+        powerBtn.setLayoutParams(new LinearLayout.LayoutParams(dp(92), dp(36)));
         powerBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (!connected) return;
@@ -415,9 +537,9 @@ public class MainActivity extends Activity implements BleLight.Listener {
 
         // 色盘
         wheel = new ColorWheelView(this);
-        LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(dp(290), dp(290));
+        LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(dp(272), dp(272));
         wlp.gravity = Gravity.CENTER_HORIZONTAL;
-        wlp.topMargin = dp(4);
+        wlp.topMargin = dp(2);
         box.addView(wheel, wlp);
         wheel.setListener(new ColorWheelView.OnColorChanged() {
             @Override public void onColor(int r, int g, int b, boolean finished) {
@@ -432,15 +554,15 @@ public class MainActivity extends Activity implements BleLight.Listener {
             }
         });
 
-        // 固定色块
+        // 色块卡片
+        LinearLayout swCard = column();
+        swCard.setBackground(card(C_BG, 0xFFEDF0F4, 14));
+        swCard.setPadding(dp(12), dp(12), dp(12), dp(12));
         LinearLayout sw1 = row();
-        sw1.setPadding(0, dp(14), 0, dp(6));
         for (int i = 0; i < SWATCH_NAMES.length; i++) {
             final int idx = i;
             TextView v = new TextView(this);
-            int c = Color.rgb(SWATCH_RGBW[i][0] * 255 / 100, SWATCH_RGBW[i][1] * 255 / 100, SWATCH_RGBW[i][2] * 255 / 100);
-            if (i == 3) c = 0xFFFFFFFF;
-            v.setBackground(shape(c, i == 3 ? C_LINE : c, i == 3 ? 1 : 0, 6));
+            v.setBackground(rippleBg(shape(swatchColor(i), i == 3 ? 0xFFDDE3EA : swatchColor(i), i == 3 ? 1 : 0, 8), 0x33000000));
             v.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View view) {
                     int[] s = SWATCH_RGBW[idx];
@@ -453,50 +575,54 @@ public class MainActivity extends Activity implements BleLight.Listener {
                     sendManualValues();
                 }
             });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(40), 1f);
             if (i > 0) lp.leftMargin = dp(8);
             sw1.addView(v, lp);
+            fixedSwatches[i] = v;
         }
-        box.addView(sw1);
-
-        // 自定义色块
+        swCard.addView(sw1);
+        View swSpace = new View(this);
+        swCard.addView(swSpace, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8)));
         LinearLayout sw2 = row();
-        sw2.setPadding(0, 0, 0, dp(6));
         for (int i = 0; i < 6; i++) {
             final int idx = i;
-            TextView v = tv("+", C_GRAY, 20);
+            TextView v = tv("+", C_HINT, 21);
             v.setGravity(Gravity.CENTER);
-            v.setBackground(shape(C_BG, C_LINE, 1, 6));
+            v.setBackground(rippleBg(shape(C_BG, 0xFFDDE3EA, 1, 8), 0x22000000));
             v.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View view) { onCustomSlotTap(idx); }
             });
             v.setOnLongClickListener(new View.OnLongClickListener() {
                 @Override public boolean onLongClick(View view) { onCustomSlotLong(idx); return true; }
             });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(40), 1f);
             if (i > 0) lp.leftMargin = dp(8);
             sw2.addView(v, lp);
             customSlots[i] = v;
         }
-        box.addView(sw2);
+        swCard.addView(sw2);
+        box.addView(swCard);
 
-        // 亮度
+        // 亮度 + 通道卡片
+        LinearLayout ctlCard = column();
+        ctlCard.setBackground(card(C_BG, 0xFFEDF0F4, 14));
+        ctlCard.setPadding(dp(14), dp(8), dp(14), dp(8));
+
         LinearLayout brow = row();
-        brow.setPadding(0, dp(10), 0, dp(2));
-        TextView bl = tv("亮度", C_TEXT, 14);
-        bl.setWidth(dp(44));
+        brow.setPadding(0, dp(6), 0, dp(6));
+        TextView bl = tv("亮度", C_GRAY, 14);
+        bl.setWidth(dp(40));
         brow.addView(bl);
         brightBar = new SeekBar(this);
         brightBar.setMax(99);
         brightBar.setProgress(99);
-        brightBar.setProgressTintList(android.content.res.ColorStateList.valueOf(C_BLUE));
-        brightBar.setThumbTintList(android.content.res.ColorStateList.valueOf(C_BLUE));
+        setSeekTint(brightBar, C_BLUE);
         brow.addView(brightBar, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         brightVal = tv("100", C_TEXT, 14);
         brightVal.setGravity(Gravity.END);
-        brightVal.setWidth(dp(36));
+        brightVal.setWidth(dp(34));
         brow.addView(brightVal);
-        box.addView(brow);
+        ctlCard.addView(brow);
         brightBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                 brightVal.setText(String.valueOf(progress + 1));
@@ -516,36 +642,40 @@ public class MainActivity extends Activity implements BleLight.Listener {
             }
         });
 
+        View div = new View(this);
+        div.setBackgroundColor(0xFFF1F3F6);
+        ctlCard.addView(div, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
         // R G B W 滑条
         final String[] names = {"R", "G", "B", "W"};
-        final int[] colors = {0xFFE53935, 0xFF43A047, 0xFF1E88E5, 0xFF222222};
+        final int[] badgeColors = {0xFFE53935, 0xFF43A047, 0xFF1E88E5, 0xFF222222};
+        final int[] seekColors = {0xFFE53935, 0xFF43A047, 0xFF1E88E5, 0xFF8A9099};
         for (int ch = 0; ch < 4; ch++) {
             final int c = ch;
             LinearLayout r = row();
-            r.setPadding(0, dp(8), 0, dp(8));
-            TextView badge = tv(names[ch], 0xFFFFFFFF, 12);
+            r.setPadding(0, dp(9), 0, dp(9));
+            TextView badge = tv(names[ch], 0xFFFFFFFF, 11);
             badge.setTypeface(Typeface.DEFAULT_BOLD);
             badge.setGravity(Gravity.CENTER);
-            badge.setBackground(shape(colors[ch], colors[ch], 0, 4));
-            r.addView(badge, new LinearLayout.LayoutParams(dp(24), dp(24)));
+            badge.setBackground(shape(badgeColors[ch], badgeColors[ch], 0, 6));
+            r.addView(badge, new LinearLayout.LayoutParams(dp(26), dp(26)));
 
             SeekBar bar = new SeekBar(this);
             bar.setMax(99);
             bar.setProgress(values[ch] - 1);
-            bar.setProgressTintList(android.content.res.ColorStateList.valueOf(colors[ch]));
-            bar.setThumbTintList(android.content.res.ColorStateList.valueOf(colors[ch]));
+            setSeekTint(bar, seekColors[ch]);
             LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            blp.leftMargin = dp(10);
+            blp.leftMargin = dp(12);
             r.addView(bar, blp);
 
             TextView val = tv(String.valueOf(values[ch]), C_TEXT, 14);
             val.setGravity(Gravity.END);
-            val.setWidth(dp(36));
+            val.setWidth(dp(34));
             r.addView(val);
 
             chBars[ch] = bar;
             chVals[ch] = val;
-            box.addView(r);
+            ctlCard.addView(r);
 
             bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
                 @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
@@ -562,6 +692,7 @@ public class MainActivity extends Activity implements BleLight.Listener {
                 }
             });
         }
+        box.addView(ctlCard);
         return sv;
     }
 
@@ -576,7 +707,57 @@ public class MainActivity extends Activity implements BleLight.Listener {
             }
         }
         if (wheel != null) wheel.setRgb(values[0], values[1], values[2]);
+        refreshSwatches();
         refreshCustomSlots();
+    }
+
+    private int swatchColor(int i) {
+        if (i == 3) return 0xFFFFFFFF;
+        return Color.rgb(SWATCH_RGBW[i][0] * 255 / 100, SWATCH_RGBW[i][1] * 255 / 100, SWATCH_RGBW[i][2] * 255 / 100);
+    }
+
+    private boolean sameColor(int[] c) {
+        return values[0] == c[0] && values[1] == c[1] && values[2] == c[2] && values[3] == c[3];
+    }
+
+    private void refreshSwatches() {
+        for (int i = 0; i < 6; i++) {
+            TextView v = fixedSwatches[i];
+            if (v == null) continue;
+            boolean on = sameColor(SWATCH_RGBW[i]);
+            int c = swatchColor(i);
+            v.setBackground(shape(c, on ? C_TEXT : (i == 3 ? 0xFFDDE3EA : c), on ? 2 : (i == 3 ? 1 : 0), 8));
+        }
+    }
+
+    private void updatePowerUi() {
+        if (powerBtn == null) return;
+        if (powerKnown && powerOn) {
+            powerBtn.setText("已开灯");
+            powerBtn.setTextColor(0xFFFFFFFF);
+            powerBtn.setBackground(rippleBg(shape(C_BLUE, C_BLUE, 0, 18), 0x55FFFFFF));
+        } else {
+            powerBtn.setText(powerKnown ? "已关灯" : "开灯");
+            powerBtn.setTextColor(C_BLUE);
+            powerBtn.setBackground(rippleBg(shape(C_BG, C_BLUE, 1, 18), 0x222E7CF0));
+        }
+    }
+
+    private void refreshCustomSlots() {
+        for (int i = 0; i < 6; i++) {
+            TextView v = customSlots[i];
+            if (v == null) continue;
+            if (i < customColors.size()) {
+                int[] c = customColors.get(i);
+                boolean on = sameColor(c);
+                v.setText("");
+                v.setBackground(shape(mixColor(c), on ? C_TEXT : 0xFFDDE3EA, on ? 2 : 1, 8));
+            } else {
+                v.setText("+");
+                v.setTextColor(C_HINT);
+                v.setBackground(rippleBg(shape(C_BG, 0xFFDDE3EA, 1, 8), 0x22000000));
+            }
+        }
     }
 
     private void sendManualValues() {
@@ -593,19 +774,6 @@ public class MainActivity extends Activity implements BleLight.Listener {
         updatePowerUi();
         ble.sendP0Command(BleLight.buildChannelCommand(send, lastState));
         scheduleSync();
-    }
-
-    private void updatePowerUi() {
-        if (powerBtn == null) return;
-        if (powerKnown && powerOn) {
-            powerBtn.setText("已开灯");
-            powerBtn.setTextColor(0xFFFFFFFF);
-            powerBtn.setBackground(shape(C_BLUE, C_BLUE, 0, 20));
-        } else {
-            powerBtn.setText(powerKnown ? "已关灯" : "开灯");
-            powerBtn.setTextColor(C_BLUE);
-            powerBtn.setBackground(shape(C_BG, C_BLUE, 1, 20));
-        }
     }
 
     // 自定义色块
@@ -632,23 +800,6 @@ public class MainActivity extends Activity implements BleLight.Listener {
             customColors.remove(idx);
             saveCustomColors();
             refreshCustomSlots();
-        }
-    }
-
-    private void refreshCustomSlots() {
-        for (int i = 0; i < 6; i++) {
-            TextView v = customSlots[i];
-            if (v == null) continue;
-            if (i < customColors.size()) {
-                int[] c = customColors.get(i);
-                int col = mixColor(c);
-                v.setText("");
-                v.setBackground(shape(col, C_LINE, 1, 6));
-            } else {
-                v.setText("+");
-                v.setTextColor(C_GRAY);
-                v.setBackground(shape(C_BG, C_LINE, 1, 6));
-            }
         }
     }
 
@@ -693,15 +844,13 @@ public class MainActivity extends Activity implements BleLight.Listener {
         ScrollView sv = new ScrollView(this);
         sv.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         sceneGrid = column();
-        sceneGrid.setPadding(dp(8), dp(8), dp(8), dp(8));
+        sceneGrid.setPadding(dp(10), dp(8), dp(10), dp(8));
         sv.addView(sceneGrid);
         page.addView(sv);
 
         LinearLayout btns = row();
-        btns.setPadding(dp(16), dp(10), dp(16), dp(16));
-        TextView reset = tv("重置", C_BLUE, 16);
-        reset.setGravity(Gravity.CENTER);
-        reset.setBackground(shape(C_BG, C_LINE, 1, 8));
+        btns.setPadding(dp(16), dp(8), dp(16), dp(16));
+        TextView reset = button("重置", false);
         reset.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 customScenes.clear();
@@ -709,21 +858,22 @@ public class MainActivity extends Activity implements BleLight.Listener {
                 rebuildSceneGrid();
             }
         });
-        TextView add = tv("添加", 0xFFFFFFFF, 16);
-        add.setGravity(Gravity.CENTER);
-        add.setBackground(shape(C_BLUE, C_BLUE, 0, 8));
+        TextView add = button("添加", true);
         add.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                if (customScenes.size() >= 6) return;
+                if (customScenes.size() >= 6) {
+                    showBubble("最多 6 个自定义情景");
+                    return;
+                }
                 customScenes.add(new int[]{values[0], values[1], values[2], values[3]});
                 saveCustomScenes();
                 rebuildSceneGrid();
             }
         });
-        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, dp(46), 1f);
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, dp(48), 1f);
         lp1.rightMargin = dp(12);
         btns.addView(reset, lp1);
-        btns.addView(add, new LinearLayout.LayoutParams(0, dp(46), 1f));
+        btns.addView(add, new LinearLayout.LayoutParams(0, dp(48), 1f));
         page.addView(btns);
 
         rebuildSceneGrid();
@@ -751,6 +901,10 @@ public class MainActivity extends Activity implements BleLight.Listener {
                     cellView = new View(this);
                 }
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                lp.leftMargin = dp(4);
+                lp.rightMargin = dp(4);
+                lp.topMargin = dp(4);
+                lp.bottomMargin = dp(4);
                 rr.addView(cellView, lp);
                 cell++;
             }
@@ -762,31 +916,31 @@ public class MainActivity extends Activity implements BleLight.Listener {
     private View buildSceneCell(final String name, int imgRes, final int[] attrs, final int modeValue, final boolean custom, final int customIdx) {
         LinearLayout box = column();
         box.setGravity(Gravity.CENTER_HORIZONTAL);
-        box.setPadding(0, dp(8), 0, dp(8));
+        box.setBackground(card(C_BG, 0xFFEDF0F4, 14));
+        box.setPadding(dp(4), dp(12), dp(4), dp(10));
 
         final FrameLayout circleBox = new FrameLayout(this);
-        circleBox.setLayoutParams(new LinearLayout.LayoutParams(dp(92), dp(92)));
+        circleBox.setLayoutParams(new LinearLayout.LayoutParams(dp(76), dp(76)));
         if (custom) {
             View dot = new View(this);
-            int col = mixColor(attrs);
-            dot.setBackground(ovalShape(col, 0, 0));
-            circleBox.addView(dot, new FrameLayout.LayoutParams(dp(82), dp(82), Gravity.CENTER));
+            dot.setBackground(ovalShape(mixColor(attrs), 0, 0));
+            circleBox.addView(dot, new FrameLayout.LayoutParams(dp(68), dp(68), Gravity.CENTER));
         } else {
             ImageView iv = new ImageView(this);
             iv.setImageResource(imgRes);
             iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            circleBox.addView(iv, new FrameLayout.LayoutParams(dp(86), dp(86), Gravity.CENTER));
+            circleBox.addView(iv, new FrameLayout.LayoutParams(dp(70), dp(70), Gravity.CENTER));
         }
         box.addView(circleBox);
 
-        TextView label = tv(name, C_TEXT, 14);
+        TextView label = tv(name, C_TEXT, 13);
         label.setGravity(Gravity.CENTER);
-        label.setPadding(0, dp(6), 0, 0);
+        label.setPadding(0, dp(8), 0, 0);
         box.addView(label, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         final Object tag = custom ? Integer.valueOf(customIdx) : Integer.valueOf(modeValue);
-        circleBox.setTag(tag);
-        sceneCells.add(circleBox);
+        box.setTag(tag);
+        sceneCells.add(box);
 
         box.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { applyScene(attrs, modeValue); }
@@ -803,6 +957,21 @@ public class MainActivity extends Activity implements BleLight.Listener {
             }
         });
         return box;
+    }
+
+    private void refreshSceneSelection() {
+        if (sceneCells == null) return;
+        for (int i = 0; i < sceneCells.size(); i++) {
+            View box = sceneCells.get(i);
+            Object tag = box.getTag();
+            boolean active = false;
+            if (tag instanceof Integer && mode != 1) {
+                int v = (Integer) tag;
+                if (i < PRESET_NAMES.length) active = (v == PRESET_MODES[i] && mode == v);
+                else active = (mode == 13 + (i - PRESET_NAMES.length));
+            }
+            box.setBackground(active ? shape(0xFFF2F7FF, C_BLUE, 2, 14) : card(C_BG, 0xFFEDF0F4, 14));
+        }
     }
 
     private void applyScene(int[] attrs, int modeValue) {
@@ -823,21 +992,6 @@ public class MainActivity extends Activity implements BleLight.Listener {
         ble.sendP0Command(BleLight.buildSceneCommand(modeValue, attrs, haveColour, lastState));
         refreshSceneSelection();
         scheduleSync();
-    }
-
-    private void refreshSceneSelection() {
-        if (sceneCells == null) return;
-        for (int i = 0; i < sceneCells.size(); i++) {
-            FrameLayout box = (FrameLayout) sceneCells.get(i);
-            Object tag = box.getTag();
-            boolean active = false;
-            if (tag instanceof Integer && mode != 1) {
-                int v = (Integer) tag;
-                if (i < PRESET_NAMES.length) active = (v == PRESET_MODES[i] && mode == v);
-                else active = (mode == 13 + (i - PRESET_NAMES.length));
-            }
-            box.setBackground(active ? ovalShape(0x00000000, C_BLUE, 2) : null);
-        }
     }
 
     private void saveCustomScenes() {
@@ -870,14 +1024,28 @@ public class MainActivity extends Activity implements BleLight.Listener {
         ScrollView sv = new ScrollView(this);
         sv.setBackgroundColor(C_PAGE_BG);
         LinearLayout box = column();
-        box.setPadding(dp(14), dp(14), dp(14), dp(20));
+        box.setPadding(dp(14), dp(12), dp(14), dp(20));
         sv.addView(box);
+
+        LinearLayout statusRow = row();
+        stStatus = tv("定时运行中", C_BLUE, 12);
+        stStatus.setTypeface(Typeface.DEFAULT_BOLD);
+        stStatus.setPadding(dp(12), dp(5), dp(12), dp(5));
+        stStatus.setBackground(shape(0xFFEAF1FE, 0xFFEAF1FE, 0, 13));
+        stStatus.setVisibility(View.GONE);
+        statusRow.addView(stStatus);
+        LinearLayout.LayoutParams srp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        srp.bottomMargin = dp(10);
+        box.addView(statusRow, srp);
+
+        LinearLayout cardBox = column();
+        cardBox.setBackground(card(C_BG, 0xFFEDF0F4, 14));
 
         stOnVal = tv("00:00", C_TEXT, 16);
         stOffVal = tv("00:00", C_TEXT, 16);
         stLoopVal = tv(LOOP_NAMES[0], C_TEXT, 16);
 
-        box.addView(settingRow("开灯时间", stOnVal, new View.OnClickListener() {
+        cardBox.addView(settingRow("开灯时间", stOnVal, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 TimePickerDialog d = new TimePickerDialog(MainActivity.this, new TimePickerDialog.OnTimeSetListener() {
                     @Override public void onTimeSet(TimePicker view, int hourOfDay, int minute) {
@@ -890,8 +1058,14 @@ public class MainActivity extends Activity implements BleLight.Listener {
                 d.show();
             }
         }));
-        box.addView(space(dp(10)));
-        box.addView(settingRow("关灯时间", stOffVal, new View.OnClickListener() {
+        View d1 = new View(this);
+        d1.setBackgroundColor(0xFFF1F3F6);
+        LinearLayout.LayoutParams d1lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        d1lp.leftMargin = dp(16);
+        d1lp.rightMargin = dp(16);
+        cardBox.addView(d1, d1lp);
+
+        cardBox.addView(settingRow("关灯时间", stOffVal, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 TimePickerDialog d = new TimePickerDialog(MainActivity.this, new TimePickerDialog.OnTimeSetListener() {
                     @Override public void onTimeSet(TimePicker view, int hourOfDay, int minute) {
@@ -904,8 +1078,14 @@ public class MainActivity extends Activity implements BleLight.Listener {
                 d.show();
             }
         }));
-        box.addView(space(dp(10)));
-        box.addView(settingRow("循环", stLoopVal, new View.OnClickListener() {
+        View d2 = new View(this);
+        d2.setBackgroundColor(0xFFF1F3F6);
+        LinearLayout.LayoutParams d2lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        d2lp.leftMargin = dp(16);
+        d2lp.rightMargin = dp(16);
+        cardBox.addView(d2, d2lp);
+
+        cardBox.addView(settingRow("循环", stLoopVal, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 new AlertDialog.Builder(MainActivity.this)
                         .setTitle("循环")
@@ -920,12 +1100,11 @@ public class MainActivity extends Activity implements BleLight.Listener {
                         .show();
             }
         }));
+        box.addView(cardBox);
 
-        stBtn = tv("定时开关", 0xFFFFFFFF, 17);
-        stBtn.setGravity(Gravity.CENTER);
-        stBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        stBtn = button("开启定时", true);
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52));
-        blp.topMargin = dp(24);
+        blp.topMargin = dp(22);
         box.addView(stBtn, blp);
         stBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -946,33 +1125,32 @@ public class MainActivity extends Activity implements BleLight.Listener {
             }
         });
 
-        TextView tip = tv("开启后按设定时间自动开灯、关灯；当前亮度取自「色彩」页。", C_GRAY, 12);
-        tip.setPadding(dp(2), dp(14), dp(2), 0);
+        TextView tip = tv("开启后按设定时间自动开灯、关灯；当前亮度取自「色彩」页。", C_HINT, 12);
+        tip.setPadding(dp(4), dp(14), dp(4), 0);
         box.addView(tip);
 
         refreshSimpleTimerUi();
         return sv;
     }
 
-    private View space(int h) {
-        View v = new View(this);
-        v.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, h));
-        return v;
-    }
-
     private View settingRow(String label, TextView value, View.OnClickListener click) {
         LinearLayout r = row();
-        r.setBackground(shape(C_BG, C_LINE, 0, 8));
         r.setPadding(dp(16), 0, dp(14), 0);
-        r.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
+        r.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(58)));
         TextView l = tv(label, C_TEXT, 16);
         r.addView(l, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         r.addView(value);
-        TextView arrow = tv(">", C_GRAY, 16);
+        TextView arrow = tv(">", C_HINT, 15);
         arrow.setPadding(dp(10), 0, 0, 0);
         r.addView(arrow);
         r.setOnClickListener(click);
         return r;
+    }
+
+    private View space(int h) {
+        View v = new View(this);
+        v.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, h));
+        return v;
     }
 
     private String fmtTime(int minutes) {
@@ -984,17 +1162,195 @@ public class MainActivity extends Activity implements BleLight.Listener {
         if (stOnVal == null) return;
         stOnVal.setText(stOn < 0 ? "00:00" : fmtTime(stOn));
         stOffVal.setText(stOff < 0 ? "00:00" : fmtTime(stOff));
-        stLoopVal.setText(LOOP_NAMES[Math.max(0, Math.min(LOOP_NAMES.length - 1, stLoop))]);
+        String loopName = LOOP_NAMES[Math.max(0, Math.min(LOOP_NAMES.length - 1, stLoop))];
+        stLoopVal.setText(loopName);
         boolean active = mode == 1;
+        if (stStatus != null) {
+            stStatus.setVisibility(active ? View.VISIBLE : View.GONE);
+            if (active) stStatus.setText("定时运行中 · " + loopName);
+        }
         if (active) {
             stBtn.setText("关闭定时");
             stBtn.setTextColor(C_BLUE);
-            stBtn.setBackground(shape(C_BG, C_BLUE, 1, 8));
+            stBtn.setBackground(rippleBg(shape(C_BG, C_BLUE, 1, 14), 0x222E7CF0));
         } else {
             boolean ready = stOn >= 0 && stOff >= 0 && stOn != stOff;
             stBtn.setText("开启定时");
-            stBtn.setTextColor(ready ? 0xFFFFFFFF : 0xFFB5B5B5);
-            stBtn.setBackground(shape(ready ? C_BLUE : 0xFFDADADA, ready ? C_BLUE : 0xFFDADADA, 0, 8));
+            if (ready) {
+                stBtn.setTextColor(0xFFFFFFFF);
+                stBtn.setBackground(rippleBg(shape(C_BLUE, C_BLUE, 0, 14), 0x55FFFFFF));
+            } else {
+                stBtn.setTextColor(0xFFA0A4AB);
+                stBtn.setBackground(shape(0xFFE9ECF0, 0xFFE9ECF0, 0, 14));
+            }
+        }
+    }
+
+    private View buildTimerPage() {
+        ScrollView sv = new ScrollView(this);
+        sv.setBackgroundColor(C_PAGE_BG);
+        LinearLayout box = column();
+        box.setPadding(dp(14), dp(12), dp(14), dp(20));
+        sv.addView(box);
+
+        // 重复
+        LinearLayout wcard = row();
+        wcard.setBackground(card(C_BG, 0xFFEDF0F4, 14));
+        wcard.setPadding(dp(14), dp(10), dp(14), dp(10));
+        TextView wl = tv("重复", C_GRAY, 14);
+        wcard.addView(wl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        final String[] wnames = {"一", "二", "三", "四", "五", "六", "日"};
+        for (int i = 0; i < 7; i++) {
+            final int idx = i;
+            TextView w = tv(wnames[i], C_GRAY, 13);
+            w.setGravity(Gravity.CENTER);
+            w.setLayoutParams(new LinearLayout.LayoutParams(dp(30), dp(30)));
+            w.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    week[idx] = week[idx] == 1 ? 0 : 1;
+                    timerDirty = true;
+                    refreshTimerUi();
+                }
+            });
+            LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) w.getLayoutParams();
+            lp.leftMargin = dp(4);
+            wcard.addView(w);
+            weekViews[i] = w;
+        }
+        box.addView(wcard);
+        box.addView(space(dp(10)));
+
+        // 变化方式
+        LinearLayout mcard = row();
+        mcard.setBackground(card(C_BG, 0xFFEDF0F4, 14));
+        mcard.setPadding(dp(14), dp(10), dp(14), dp(10));
+        TextView ml = tv("变化方式", C_GRAY, 14);
+        mcard.addView(ml, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        methodGrad = tv("渐变", C_GRAY, 13);
+        methodGrad.setGravity(Gravity.CENTER);
+        methodGrad.setLayoutParams(new LinearLayout.LayoutParams(dp(58), dp(30)));
+        methodGrad.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { timerMethod = 2; timerDirty = true; refreshTimerUi(); }
+        });
+        methodJump = tv("跳变", C_GRAY, 13);
+        methodJump.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams jlp = new LinearLayout.LayoutParams(dp(58), dp(30));
+        jlp.leftMargin = dp(6);
+        methodJump.setLayoutParams(jlp);
+        methodJump.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { timerMethod = 1; timerDirty = true; refreshTimerUi(); }
+        });
+        mcard.addView(methodGrad);
+        mcard.addView(methodJump);
+        box.addView(mcard);
+        box.addView(space(dp(10)));
+
+        nodeListBox = column();
+        box.addView(nodeListBox);
+
+        TextView addBtn = button("添加时间点", false);
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46));
+        alp.topMargin = dp(4);
+        box.addView(addBtn, alp);
+        addBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (nodes.size() >= 12) {
+                    showBubble("最多 12 个时间点");
+                    return;
+                }
+                openNodeDialog(-1);
+            }
+        });
+
+        LinearLayout btns = row();
+        btns.setPadding(0, dp(18), 0, 0);
+        TextView exit = button("退出定时", false);
+        exit.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { exitTiming(); }
+        });
+        TextView save = button("保存并启用", true);
+        save.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { saveTimer(); }
+        });
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, dp(48), 1f);
+        lp1.rightMargin = dp(12);
+        btns.addView(exit, lp1);
+        btns.addView(save, new LinearLayout.LayoutParams(0, dp(48), 1f));
+        box.addView(btns);
+
+        TextView tip = tv("每个时间点设置一次亮度，按时间顺序生效；未选星期则不重复执行一次。", C_HINT, 12);
+        tip.setPadding(dp(4), dp(14), dp(4), 0);
+        box.addView(tip);
+
+        refreshTimerUi();
+        return sv;
+    }
+
+    private void refreshTimerUi() {
+        if (nodeListBox == null) return;
+        for (int i = 0; i < 7; i++) {
+            TextView w = weekViews[i];
+            if (w == null) continue;
+            boolean on = week[i] == 1;
+            w.setTextColor(on ? 0xFFFFFFFF : C_GRAY);
+            w.setBackground(shape(on ? C_BLUE : 0xFFF1F3F6, on ? C_BLUE : 0xFFF1F3F6, 0, 15));
+        }
+        if (methodGrad != null) {
+            boolean g = timerMethod != 1;
+            methodGrad.setTextColor(g ? 0xFFFFFFFF : C_GRAY);
+            methodGrad.setBackground(shape(g ? C_BLUE : 0xFFF1F3F6, g ? C_BLUE : 0xFFF1F3F6, 0, 8));
+            methodJump.setTextColor(!g ? 0xFFFFFFFF : C_GRAY);
+            methodJump.setBackground(shape(!g ? C_BLUE : 0xFFF1F3F6, !g ? C_BLUE : 0xFFF1F3F6, 0, 8));
+        }
+        nodeListBox.removeAllViews();
+        if (nodes.isEmpty()) {
+            LinearLayout emptyCard = column();
+            emptyCard.setBackground(card(C_BG, 0xFFEDF0F4, 14));
+            emptyCard.setGravity(Gravity.CENTER);
+            emptyCard.setPadding(dp(16), dp(26), dp(16), dp(26));
+            TextView t1 = tv("还没有时间点", C_GRAY, 14);
+            t1.setGravity(Gravity.CENTER);
+            emptyCard.addView(t1);
+            TextView t2 = tv("点击下方「添加时间点」新建", C_HINT, 12);
+            t2.setGravity(Gravity.CENTER);
+            t2.setPadding(0, dp(6), 0, 0);
+            emptyCard.addView(t2);
+            nodeListBox.addView(emptyCard, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            return;
+        }
+        for (int i = 0; i < nodes.size(); i++) {
+            final int idx = i;
+            final int[] n = nodes.get(i);
+            LinearLayout r = row();
+            r.setBackground(rippleBg(card(C_BG, 0xFFEDF0F4, 12), 0x14000000));
+            r.setPadding(dp(14), dp(11), dp(8), dp(11));
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.bottomMargin = dp(8);
+            r.setLayoutParams(rlp);
+
+            LinearLayout texts = column();
+            TextView t1 = tv(fmtTime(n[0]), C_TEXT, 17);
+            t1.setTypeface(Typeface.DEFAULT_BOLD);
+            texts.addView(t1);
+            TextView t2 = tv("R " + n[1] + "   G " + n[2] + "   B " + n[3] + "   W " + n[4], C_GRAY, 12);
+            t2.setPadding(0, dp(3), 0, 0);
+            texts.addView(t2);
+            r.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView del = tv("删除", C_HINT, 13);
+            del.setPadding(dp(12), dp(10), dp(10), dp(10));
+            del.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    nodes.remove(idx);
+                    timerDirty = true;
+                    refreshTimerUi();
+                }
+            });
+            r.addView(del);
+            r.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { openNodeDialog(idx); }
+            });
+            nodeListBox.addView(r);
         }
     }
 
@@ -1058,181 +1414,41 @@ public class MainActivity extends Activity implements BleLight.Listener {
 
     // ---------------- 定时页 ----------------
 
-    private View buildTimerPage() {
-        ScrollView sv = new ScrollView(this);
-        sv.setBackgroundColor(C_PAGE_BG);
-        LinearLayout box = column();
-        box.setPadding(dp(14), dp(12), dp(14), dp(20));
-        sv.addView(box);
-
-        // 重复
-        LinearLayout wrow = row();
-        wrow.setBackground(shape(C_BG, C_LINE, 0, 8));
-        wrow.setPadding(dp(14), dp(10), dp(14), dp(10));
-        TextView wl = tv("重复", C_TEXT, 15);
-        wrow.addView(wl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        final String[] wnames = {"一", "二", "三", "四", "五", "六", "日"};
-        for (int i = 0; i < 7; i++) {
-            final int idx = i;
-            TextView w = tv(wnames[i], C_TEXT, 13);
-            w.setGravity(Gravity.CENTER);
-            w.setLayoutParams(new LinearLayout.LayoutParams(dp(30), dp(30)));
-            w.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    week[idx] = week[idx] == 1 ? 0 : 1;
-                    timerDirty = true;
-                    refreshTimerUi();
-                }
-            });
-            LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) w.getLayoutParams();
-            lp.leftMargin = dp(4);
-            wrow.addView(w);
-            weekViews[i] = w;
-        }
-        box.addView(wrow);
-        box.addView(space(dp(10)));
-
-        // 变化方式
-        LinearLayout mrow = row();
-        mrow.setBackground(shape(C_BG, C_LINE, 0, 8));
-        mrow.setPadding(dp(14), dp(10), dp(14), dp(10));
-        TextView ml = tv("变化方式", C_TEXT, 15);
-        mrow.addView(ml, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        methodGrad = tv("渐变", C_TEXT, 13);
-        methodGrad.setGravity(Gravity.CENTER);
-        methodGrad.setLayoutParams(new LinearLayout.LayoutParams(dp(64), dp(30)));
-        methodGrad.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { timerMethod = 2; timerDirty = true; refreshTimerUi(); }
-        });
-        methodJump = tv("跳变", C_TEXT, 13);
-        methodJump.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams jlp = new LinearLayout.LayoutParams(dp(64), dp(30));
-        jlp.leftMargin = dp(6);
-        methodJump.setLayoutParams(jlp);
-        methodJump.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { timerMethod = 1; timerDirty = true; refreshTimerUi(); }
-        });
-        mrow.addView(methodGrad);
-        mrow.addView(methodJump);
-        box.addView(mrow);
-        box.addView(space(dp(10)));
-
-        nodeListBox = column();
-        box.addView(nodeListBox);
-
-        TextView addBtn = tv("+ 添加时间点", C_BLUE, 15);
-        addBtn.setGravity(Gravity.CENTER);
-        addBtn.setBackground(shape(C_BG, C_BLUE, 1, 8));
-        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
-        alp.topMargin = dp(6);
-        box.addView(addBtn, alp);
-        addBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                if (nodes.size() >= 12) {
-                    showBubble("最多 12 个时间点");
-                    return;
-                }
-                openNodeDialog(-1);
+    private void loadTimerFromState() {
+        nodes.clear();
+        int n = intOf(lastState.get("nodeNum"), 0);
+        if (n < 0) n = 0;
+        if (n > 12) n = 12;
+        int count = channelCount();
+        for (int i = 0; i < n; i++) {
+            int t = intOf(lastState.get("nodeTime" + (i + 1)), 0);
+            int[] node = new int[]{t, 0, 0, 0, 0};
+            for (int ch = 0; ch < 4 && ch < count; ch++) {
+                Object o = lastState.get("colour" + (ch + 1));
+                if (o instanceof byte[] && i < ((byte[]) o).length) node[1 + ch] = ((byte[]) o)[i] & 0xff;
             }
-        });
-
-        LinearLayout btns = row();
-        btns.setPadding(0, dp(18), 0, 0);
-        TextView exit = tv("退出定时", C_BLUE, 16);
-        exit.setGravity(Gravity.CENTER);
-        exit.setBackground(shape(C_BG, C_BLUE, 1, 8));
-        exit.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { exitTiming(); }
-        });
-        TextView save = tv("保存并启用", 0xFFFFFFFF, 16);
-        save.setGravity(Gravity.CENTER);
-        save.setBackground(shape(C_BLUE, C_BLUE, 0, 8));
-        save.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { saveTimer(); }
-        });
-        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, dp(46), 1f);
-        lp1.rightMargin = dp(12);
-        btns.addView(exit, lp1);
-        btns.addView(save, new LinearLayout.LayoutParams(0, dp(46), 1f));
-        box.addView(btns);
-
-        TextView tip = tv("每个时间点设置一次亮度，按时间顺序生效；未选星期则不重复执行一次。", C_GRAY, 12);
-        tip.setPadding(dp(2), dp(14), dp(2), 0);
-        box.addView(tip);
-
-        refreshTimerUi();
-        return sv;
-    }
-
-    private void refreshTimerUi() {
-        if (nodeListBox == null) return;
-        for (int i = 0; i < 7; i++) {
-            TextView w = weekViews[i];
-            if (w == null) continue;
-            boolean on = week[i] == 1;
-            w.setTextColor(on ? 0xFFFFFFFF : C_GRAY);
-            w.setBackground(shape(on ? C_BLUE : C_BG, on ? C_BLUE : C_LINE, on ? 0 : 1, 15));
+            nodes.add(node);
         }
-        if (methodGrad != null) {
-            boolean g = timerMethod != 1;
-            methodGrad.setTextColor(g ? 0xFFFFFFFF : C_GRAY);
-            methodGrad.setBackground(shape(g ? C_BLUE : C_BG, g ? C_BLUE : C_LINE, g ? 0 : 1, 6));
-            methodJump.setTextColor(!g ? 0xFFFFFFFF : C_GRAY);
-            methodJump.setBackground(shape(!g ? C_BLUE : C_BG, !g ? C_BLUE : C_LINE, !g ? 0 : 1, 6));
+        Object cyc = lastState.get("cycleDate");
+        if (cyc instanceof byte[]) {
+            byte[] b = (byte[]) cyc;
+            for (int i = 0; i < 7 && i < b.length; i++) week[i] = (b[i] & 0xff) != 0 ? 1 : 0;
         }
-        nodeListBox.removeAllViews();
-        if (nodes.isEmpty()) {
-            TextView empty = tv("暂无时间点，点击下方添加", C_GRAY, 13);
-            empty.setGravity(Gravity.CENTER);
-            empty.setPadding(0, dp(24), 0, dp(16));
-            nodeListBox.addView(empty);
-            return;
-        }
-        for (int i = 0; i < nodes.size(); i++) {
-            final int idx = i;
-            final int[] n = nodes.get(i);
-            LinearLayout r = row();
-            r.setBackground(shape(C_BG, C_LINE, 0, 8));
-            r.setPadding(dp(14), dp(10), dp(10), dp(10));
-            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            rlp.bottomMargin = dp(8);
-            r.setLayoutParams(rlp);
-
-            LinearLayout texts = column();
-            TextView t1 = tv(fmtTime(n[0]), C_TEXT, 17);
-            t1.setTypeface(Typeface.DEFAULT_BOLD);
-            texts.addView(t1);
-            TextView t2 = tv("R" + n[1] + "  G" + n[2] + "  B" + n[3] + "  W" + n[4], C_GRAY, 12);
-            t2.setPadding(0, dp(2), 0, 0);
-            texts.addView(t2);
-            r.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-            TextView del = tv("删除", C_GRAY, 13);
-            del.setPadding(dp(10), dp(8), dp(6), dp(8));
-            del.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    nodes.remove(idx);
-                    timerDirty = true;
-                    refreshTimerUi();
-                }
-            });
-            r.addView(del);
-            r.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) { openNodeDialog(idx); }
-            });
-            nodeListBox.addView(r);
-        }
+        int m = intOf(lastState.get("remark1"), 2);
+        timerMethod = (m == 1) ? 1 : 2;
+        timerDirty = false;
     }
 
     private void openNodeDialog(final int index) {
         final int[] cur = index >= 0 ? nodes.get(index).clone() : new int[]{480, values[0], values[1], values[2], values[3]};
         LinearLayout box = column();
-        box.setPadding(dp(20), dp(10), dp(20), dp(4));
+        box.setPadding(dp(20), dp(12), dp(20), dp(4));
 
         final TextView timeBtn = tv("时间  " + fmtTime(cur[0]), C_BLUE, 16);
+        timeBtn.setTypeface(Typeface.DEFAULT_BOLD);
         timeBtn.setGravity(Gravity.CENTER);
-        timeBtn.setBackground(shape(C_BG, C_BLUE, 1, 6));
-        box.addView(timeBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
+        timeBtn.setBackground(rippleBg(shape(0xFFF2F7FF, 0xFFDCE7FA, 1, 10), 0x222E7CF0));
+        box.addView(timeBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
         timeBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 TimePickerDialog d = new TimePickerDialog(MainActivity.this, new TimePickerDialog.OnTimeSetListener() {
@@ -1246,29 +1462,32 @@ public class MainActivity extends Activity implements BleLight.Listener {
         });
 
         final String[] names = {"R", "G", "B", "W"};
-        final SeekBar[] bars = new SeekBar[4];
+        final int[] colors = {0xFFE53935, 0xFF43A047, 0xFF1E88E5, 0xFF8A9099};
+        final int[] badgeColors = {0xFFE53935, 0xFF43A047, 0xFF1E88E5, 0xFF222222};
         final TextView[] vals = new TextView[4];
         for (int ch = 0; ch < 4; ch++) {
             final int c = ch;
             LinearLayout r = row();
             r.setPadding(0, dp(8), 0, dp(8));
-            TextView l = tv(names[ch], C_TEXT, 14);
-            l.setWidth(dp(28));
-            r.addView(l);
+            TextView badge = tv(names[ch], 0xFFFFFFFF, 11);
+            badge.setTypeface(Typeface.DEFAULT_BOLD);
+            badge.setGravity(Gravity.CENTER);
+            badge.setBackground(shape(badgeColors[ch], badgeColors[ch], 0, 6));
+            r.addView(badge, new LinearLayout.LayoutParams(dp(24), dp(24)));
             SeekBar bar = new SeekBar(MainActivity.this);
             bar.setMax(99);
             int v = cur[1 + ch];
             if (v < 1) v = 1;
             if (v > 100) v = 100;
             bar.setProgress(v - 1);
-            bar.setProgressTintList(android.content.res.ColorStateList.valueOf(C_BLUE));
-            bar.setThumbTintList(android.content.res.ColorStateList.valueOf(C_BLUE));
-            r.addView(bar, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            setSeekTint(bar, colors[ch]);
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            blp.leftMargin = dp(10);
+            r.addView(bar, blp);
             final TextView val = tv(String.valueOf(cur[1 + ch]), C_TEXT, 14);
             val.setGravity(Gravity.END);
-            val.setWidth(dp(36));
+            val.setWidth(dp(34));
             r.addView(val);
-            bars[ch] = bar;
             vals[ch] = val;
             bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
                 @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
@@ -1294,31 +1513,6 @@ public class MainActivity extends Activity implements BleLight.Listener {
                 })
                 .setNegativeButton("取消", null)
                 .show();
-    }
-
-    private void loadTimerFromState() {
-        nodes.clear();
-        int n = intOf(lastState.get("nodeNum"), 0);
-        if (n < 0) n = 0;
-        if (n > 12) n = 12;
-        int count = channelCount();
-        for (int i = 0; i < n; i++) {
-            int t = intOf(lastState.get("nodeTime" + (i + 1)), 0);
-            int[] node = new int[]{t, 0, 0, 0, 0};
-            for (int ch = 0; ch < 4 && ch < count; ch++) {
-                Object o = lastState.get("colour" + (ch + 1));
-                if (o instanceof byte[] && i < ((byte[]) o).length) node[1 + ch] = ((byte[]) o)[i] & 0xff;
-            }
-            nodes.add(node);
-        }
-        Object cyc = lastState.get("cycleDate");
-        if (cyc instanceof byte[]) {
-            byte[] b = (byte[]) cyc;
-            for (int i = 0; i < 7 && i < b.length; i++) week[i] = (b[i] & 0xff) != 0 ? 1 : 0;
-        }
-        int m = intOf(lastState.get("remark1"), 2);
-        timerMethod = (m == 1) ? 1 : 2;
-        timerDirty = false;
     }
 
     private void saveTimer() {
@@ -1456,43 +1650,6 @@ public class MainActivity extends Activity implements BleLight.Listener {
 
     // ---------------- BleLight.Listener ----------------
 
-    @Override public void onScanState(boolean scanning) {
-        btnScan.setText(scanning ? "停止" : "扫描");
-    }
-
-    @Override public void onDevice(String name, String mac, String pk, int rssi, boolean needAuth) {
-        addDeviceRow(name, mac, pk, rssi, needAuth);
-    }
-
-    @Override public void onLinkState(String text) {
-        if ("已连接".equals(text)) showBubble("已连接");
-    }
-
-    @Override public void onConnected() {
-        connected = true;
-        btnScan.setText("断开");
-        scanScroll.setVisibility(View.GONE);
-        devicePage.setVisibility(View.VISIBLE);
-        lastState.clear();
-        pendingVals.clear();
-        pendingExp.clear();
-        powerKnown = false;
-        updatePowerUi();
-        switchTab(currentTab);
-    }
-
-    @Override public void onDisconnected(String reason) {
-        connected = false;
-        btnScan.setText("扫描");
-        devicePage.setVisibility(View.GONE);
-        scanScroll.setVisibility(View.VISIBLE);
-        powerKnown = false;
-        pendingVals.clear();
-        pendingExp.clear();
-        updatePowerUi();
-        if (!TextUtils.isEmpty(reason) && !reason.equals("已断开")) showBubble(reason);
-    }
-
     @Override public void onData(Map<String, Object> data) {
         if (data == null) return;
         Map<String, Object> incoming = filterPending(data);
@@ -1595,14 +1752,33 @@ public class MainActivity extends Activity implements BleLight.Listener {
         DeviceRow row = new DeviceRow();
         row.mac = mac;
 
-        LinearLayout box = column();
-        box.setPadding(dp(16), dp(12), dp(16), dp(12));
+        LinearLayout box = row();
+        box.setBackground(rippleBg(card(C_BG, 0xFFEDF0F4, 14), 0x14000000));
+        box.setPadding(dp(14), dp(12), dp(14), dp(12));
+        LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        boxLp.bottomMargin = dp(8);
+        box.setLayoutParams(boxLp);
 
+        TextView icon = tv("灯", C_BLUE, 14);
+        icon.setTypeface(Typeface.DEFAULT_BOLD);
+        icon.setGravity(Gravity.CENTER);
+        icon.setBackground(ovalShape(0xFFEAF1FE, 0, 0));
+        box.addView(icon, new LinearLayout.LayoutParams(dp(40), dp(40)));
+
+        LinearLayout texts = column();
+        texts.setPadding(dp(12), 0, 0, 0);
         TextView t1 = tv(name, C_TEXT, 16);
-        box.addView(t1);
-        TextView t2 = tv(mac + "   " + rssi + " dBm", C_GRAY, 12);
-        t2.setPadding(0, dp(2), 0, 0);
-        box.addView(t2);
+        t1.setTypeface(Typeface.DEFAULT_BOLD);
+        texts.addView(t1);
+        TextView t2 = tv(mac + "   " + rssi + " dBm", C_HINT, 12);
+        t2.setPadding(0, dp(3), 0, 0);
+        texts.addView(t2);
+        box.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView go = tv("连接", C_BLUE, 14);
+        go.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(go);
+
         box.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 ble.stopScan();
@@ -1613,7 +1789,48 @@ public class MainActivity extends Activity implements BleLight.Listener {
         row.view = box;
         deviceRows.add(row);
         deviceList.addView(box);
-        deviceList.addView(divider());
+    }
+
+    @Override public void onScanState(boolean scanning) {
+        btnScan.setText(scanning ? "停止" : "扫描");
+        if (scanEmpty != null) {
+            scanEmpty.setVisibility(!scanning && deviceRows.isEmpty() ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    @Override public void onDevice(String name, String mac, String pk, int rssi, boolean needAuth) {
+        addDeviceRow(name, mac, pk, rssi, needAuth);
+        if (scanEmpty != null) scanEmpty.setVisibility(View.GONE);
+    }
+
+    @Override public void onLinkState(String text) {
+        if ("已连接".equals(text)) showBubble("已连接");
+    }
+
+    @Override public void onConnected() {
+        connected = true;
+        btnScan.setText("断开");
+        scanScroll.setVisibility(View.GONE);
+        devicePage.setVisibility(View.VISIBLE);
+        lastState.clear();
+        pendingVals.clear();
+        pendingExp.clear();
+        powerKnown = false;
+        updatePowerUi();
+        switchTab(currentTab);
+    }
+
+    @Override public void onDisconnected(String reason) {
+        connected = false;
+        btnScan.setText("扫描");
+        devicePage.setVisibility(View.GONE);
+        scanScroll.setVisibility(View.VISIBLE);
+        powerKnown = false;
+        pendingVals.clear();
+        pendingExp.clear();
+        updatePowerUi();
+        if (scanEmpty != null) scanEmpty.setVisibility(deviceRows.isEmpty() ? View.VISIBLE : View.GONE);
+        if (!TextUtils.isEmpty(reason) && !reason.equals("已断开")) showBubble(reason);
     }
 
     private void clearDevices() {
@@ -1676,6 +1893,103 @@ public class MainActivity extends Activity implements BleLight.Listener {
         }
     }
 
+    // ---------------- 检查更新 ----------------
+
+    private String versionName() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return pi.versionName == null ? "0" : pi.versionName;
+        } catch (Exception e) {
+            return "0";
+        }
+    }
+
+    private void checkUpdate(final boolean manual) {
+        if (updateChecking) return;
+        updateChecking = true;
+        final String cur = versionName();
+        if (manual) showBubble("正在检查更新...");
+        UpdateManager.check(this, cur, new UpdateManager.Callback() {
+            @Override public void onResult(final UpdateManager.Info info, final boolean checked) {
+                mainHandler.post(new Runnable() {
+                    @Override public void run() {
+                        updateChecking = false;
+                        if (info == null) {
+                            if (manual) {
+                                showBubble(checked ? "已是最新版本 v" + cur : "检查更新失败，请检查网络");
+                            }
+                            return;
+                        }
+                        String skipped = prefs.getString("skip_version", "");
+                        if (!manual && info.version.equals(skipped)) return;
+                        showUpdateDialog(info);
+                    }
+                });
+            }
+        });
+    }
+
+    private void showUpdateDialog(final UpdateManager.Info info) {
+        StringBuilder msg = new StringBuilder();
+        if (info.changelog != null && info.changelog.trim().length() > 0) {
+            msg.append(info.changelog.trim());
+        } else {
+            msg.append("发现新版本 v").append(info.version);
+        }
+        msg.append("\n\n版本：v").append(info.version);
+        if (info.size > 0) msg.append("   大小：").append(humanSize(info.size));
+        msg.append("   来源：").append(info.source);
+        new AlertDialog.Builder(this)
+                .setTitle("发现新版本")
+                .setMessage(msg.toString())
+                .setPositiveButton("立即更新", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface dialog, int which) { startDownload(info); }
+                })
+                .setNegativeButton("稍后", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface dialog, int which) {
+                        prefs.edit().putString("skip_version", info.version).apply();
+                    }
+                })
+                .show();
+    }
+
+    private String humanSize(long bytes) {
+        if (bytes >= 1024 * 1024) return String.format("%.1f MB", bytes / 1048576.0);
+        if (bytes >= 1024) return String.format("%.0f KB", bytes / 1024.0);
+        return bytes + " B";
+    }
+
+    private void startDownload(UpdateManager.Info info) {
+        try {
+            DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+            if (dm == null) {
+                showBubble("系统下载服务不可用");
+                return;
+            }
+            DownloadManager.Request req = new DownloadManager.Request(Uri.parse(info.download));
+            req.setTitle("水族灯 v" + info.version);
+            req.setDescription("正在下载更新");
+            req.setMimeType("application/vnd.android.package-archive");
+            req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            req.setDestinationInExternalFilesDir(this, Environment.DIRECTORY_DOWNLOADS, "rgbw-light-" + info.version + ".apk");
+            downloadId = dm.enqueue(req);
+            showBubble("开始下载更新 v" + info.version);
+        } catch (Exception e) {
+            showBubble("无法开始下载：" + e.getMessage());
+        }
+    }
+
+    private void installApk(Uri uri) {
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(uri, "application/vnd.android.package-archive");
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception e) {
+            showBubble("请在通知栏或下载目录中手动安装");
+        }
+    }
+
     private long lastBackTime = 0;
 
     @Override public void onBackPressed() {
@@ -1690,6 +2004,10 @@ public class MainActivity extends Activity implements BleLight.Listener {
 
     @Override protected void onDestroy() {
         super.onDestroy();
+        if (receiverRegistered) {
+            try { unregisterReceiver(downloadReceiver); } catch (Exception ignored) {}
+            receiverRegistered = false;
+        }
         if (ble != null) {
             try { ble.stopScan(); ble.disconnect(); } catch (Exception ignored) {}
         }
