@@ -474,6 +474,33 @@ public class MainActivity extends Activity implements BleLight.Listener {
             if (brightBar.getProgress() != 99) brightBar.setProgress(99);
             brightVal.setText("100");
         }
+        saveBrightState();
+    }
+
+    private void saveBrightState() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 4; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(brightBase[i]);
+        }
+        prefs.edit().putInt("bright_pct", brightPct).putString("bright_base", sb.toString()).apply();
+    }
+
+    private void syncBrightUi() {
+        if (brightBar == null) return;
+        int p = Math.max(1, Math.min(100, brightPct));
+        if (brightBar.getProgress() != p - 1) brightBar.setProgress(p - 1);
+        brightVal.setText(String.valueOf(p));
+    }
+
+    private int[] expectedBrightValues() {
+        int[] e = new int[4];
+        for (int i = 0; i < 4; i++) {
+            int v = Math.round(brightBase[i] * brightPct / 100f);
+            if (v < 1 && brightBase[i] > 0) v = 1;
+            e[i] = v;
+        }
+        return e;
     }
 
     private void switchTab(int idx) {
@@ -638,6 +665,7 @@ public class MainActivity extends Activity implements BleLight.Listener {
             }
             @Override public void onStopTrackingTouch(SeekBar seekBar) {
                 brightDragging = false;
+                saveBrightState();
                 sendManualValues();
             }
         });
@@ -1637,6 +1665,7 @@ public class MainActivity extends Activity implements BleLight.Listener {
     private void applyValuesToUi() {
         updatePowerUi();
         updateChannelUiFromValues();
+        syncBrightUi();
         refreshSimpleTimerUi();
     }
 
@@ -1646,6 +1675,19 @@ public class MainActivity extends Activity implements BleLight.Listener {
         stOn = prefs.getInt("stOn", -1);
         stOff = prefs.getInt("stOff", -1);
         stLoop = prefs.getInt("stLoop", 0);
+        int pct = prefs.getInt("bright_pct", 100);
+        String bs = prefs.getString("bright_base", "");
+        if (pct >= 1 && pct <= 100 && bs.length() > 0) {
+            String[] parts = bs.split(",");
+            if (parts.length == 4) {
+                try {
+                    for (int i = 0; i < 4; i++) brightBase[i] = Integer.parseInt(parts[i]);
+                    brightPct = pct;
+                    int[] e = expectedBrightValues();
+                    for (int i = 0; i < 4; i++) values[i] = e[i];
+                } catch (Exception ignored) {}
+            }
+        }
     }
 
     // ---------------- BleLight.Listener ----------------
@@ -1719,8 +1761,17 @@ public class MainActivity extends Activity implements BleLight.Listener {
             }
             boolean same = nv[0] == values[0] && nv[1] == values[1] && nv[2] == values[2] && nv[3] == values[3];
             if (!same) {
+                boolean keepBright = false;
+                if (brightPct < 100) {
+                    int[] exp = expectedBrightValues();
+                    keepBright = nv[0] == exp[0] && nv[1] == exp[1] && nv[2] == exp[2] && nv[3] == exp[3];
+                }
                 for (int i = 0; i < 4; i++) values[i] = nv[i];
-                setBaseFromValues();
+                if (keepBright) {
+                    syncBrightUi();
+                } else {
+                    setBaseFromValues();
+                }
                 updateChannelUiFromValues();
                 uiChanged = true;
             }

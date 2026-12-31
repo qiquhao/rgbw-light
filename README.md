@@ -3,7 +3,7 @@
 针对机智水族（Gizwits）蓝牙 RGBW 水族灯的极简安卓客户端，不依赖机智云账号和云端，本地 BLE 直连控制。
 
 - 包名：`com.qiquhao.rgbwlight`
-- 版本：v1.6（versionCode 7）
+- 版本：v1.7（versionCode 8）
 - 体积：约 640 KB
 - 最低系统：Android 8.0（API 26）
 - 签名：自签（LCS），仅供个人使用与学习交流
@@ -21,7 +21,7 @@
 
 ## 安装
 
-下载 [release/rgbw-light-v1.6.apk](release/rgbw-light-v1.6.apk)，允许安装未知来源应用后安装。
+下载 [release/rgbw-light-v1.7.apk](release/rgbw-light-v1.7.apk)，允许安装未知来源应用后安装。
 
 首次打开需要授予「附近设备 / 蓝牙」权限并开启蓝牙。如果原版「机智水族」APP 正在连接该灯，请先退出原 APP。
 
